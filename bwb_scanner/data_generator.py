@@ -20,7 +20,7 @@ class OptionsChainGenerator:
             seed: Random seed for reproducibility
         """
         self.ticker = ticker
-        np.random.seed(seed)
+        self._rng = np.random.default_rng(seed)
     
     def _generate_strikes(
         self,
@@ -113,7 +113,7 @@ class OptionsChainGenerator:
         
         iv = base_iv * smile_factor * term_factor
         
-        noise = np.random.normal(0, 0.01)
+        noise = self._rng.normal(0, 0.01)
         iv = iv + noise
         
         return round(max(0.05, min(1.5, iv)), 4)

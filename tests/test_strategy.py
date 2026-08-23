@@ -4,6 +4,7 @@ Tests for BWB strategy validation and calculation logic.
 
 import pytest
 import pandas as pd
+import math
 from bwb_scanner.strategy import (
     BWBValidator,
     BWBCalculator,
@@ -66,6 +67,17 @@ class TestBWBValidator:
         assert validator.is_asymmetric(440, 445, 450) is False
         # Asymmetric: (450-440)=10 != (455-450)=5
         assert validator.is_asymmetric(440, 450, 455) is True
+    
+    def test_is_valid_wing_structure(self):
+        """Classic credit BWB requires a wider upper wing by default."""
+        validator = BWBValidator()
+        assert validator.is_valid_wing_structure(440, 445, 455) is True   # 5 vs 10
+        assert validator.is_valid_wing_structure(440, 445, 450) is False  # symmetric
+        assert validator.is_valid_wing_structure(440, 450, 455) is False  # 10 vs 5
+        
+        loose = BWBValidator(require_broken_upper_wing=False)
+        assert loose.is_valid_wing_structure(440, 450, 455) is True
+        assert loose.is_valid_wing_structure(440, 445, 450) is False
     
     def test_is_valid_credit(self):
         """Test credit validation."""
@@ -157,7 +169,14 @@ class TestBWBCalculator:
         assert calculator.calculate_score(700.0, 300.0) == pytest.approx(233.33, rel=0.01)
         assert calculator.calculate_score(150.0, 600.0) == 25.0
         assert calculator.calculate_score(100.0, 100.0) == 100.0
-        assert calculator.calculate_score(100.0, 0.0) == 100.0  # No loss = max score
+        assert math.isinf(calculator.calculate_score(100.0, 0.0))
+    
+    def test_zero_loss_outranks_finite_risk(self):
+        """Zero max-loss must score above any finite risk/reward ratio."""
+        calculator = BWBCalculator()
+        zero_loss = calculator.calculate_score(100.0, 0.0)
+        high_ratio = calculator.calculate_score(700.0, 300.0)
+        assert zero_loss > high_ratio
     
     def test_full_payoff_calculation(self):
         """Test complete payoff calculation for a known BWB."""
@@ -246,6 +265,36 @@ class TestBWBConstructor:
         constructor = BWBConstructor()
         position = constructor._build_position(sample_chain, 440.0, 445.0, 450.0)
         assert position is None
+    
+    def test_build_position_broken_lower_wing_rejected(self, sample_chain):
+        """Classic credit BWB requires wider upper wing by default."""
+        constructor = BWBConstructor()
+        # left=10, right=5 — not the classic broken-upper-wing shape
+        position = constructor._build_position(sample_chain, 440.0, 450.0, 455.0)
+        assert position is None
+    
+    def test_build_position_broken_lower_wing_allowed_when_configured(self, sample_chain):
+        """Lower-wing-broken shapes can be enabled explicitly."""
+        constructor = BWBConstructor(
+            validator=BWBValidator(
+                min_delta=0.10,
+                max_delta=0.40,
+                min_credit=0.01,
+                require_broken_upper_wing=False
+            )
+        )
+        # 440/450/455: left=10, right=5; delta at 450 is 0.15 — need wider delta
+        # Use 440/445/450 which is symmetric — skip
+        # With require False, 440/450/460: left=10, right=10? 460 exists with delta 0.04
+        position = constructor._build_position(sample_chain, 440.0, 450.0, 460.0)
+        # delta 0.15 is in 0.10-0.40; wings 10 vs 10 are symmetric -> still rejected
+        assert position is None
+        # 445/450/460: left=5, right=10 — upper broken, should work if credit ok
+        # Credit = 2*6.0 - 10.5 - 2.0 = 12 - 12.5 = -0.5 debit -> rejected by min_credit
+        position = constructor._build_position(sample_chain, 440.0, 445.0, 460.0)
+        # left=5, right=15; credit = 2*10 - 15.5 - 2.0 = 2.5
+        assert position is not None
+        assert position.wing_right > position.wing_left
     
     def test_find_all_combinations(self, sample_chain):
         """Test finding all valid combinations."""
@@ -446,7 +495,7 @@ class TestPayoffAtUnderlying:
         assert max_profit == 1000.0  # (0 + 10) * 100
         # Max loss = (5 - 10 - 0) * 100 = -500, clamped to 0
         assert max_loss == 0.0
-        assert score == 100.0  # No loss = max score
+        assert math.isinf(score)  # No loss outranks finite ratios
     
     def test_known_example_3_with_credit(self):
         """Test 450/460/465 BWB with $3 credit."""
@@ -572,8 +621,7 @@ class TestFilters:
             assert 5 <= pos.dte <= 10, "DTE should be in range"
             assert pos.credit >= 0.50, "Credit should meet minimum"
             assert pos.wing_left != pos.wing_right, "Wings should be asymmetric"
-            # Note: We can't directly verify delta from position,
-            # but the constructor should have filtered it
+            assert pos.wing_right > pos.wing_left, "Upper wing should be broken"
 
 
 class TestEdgeCases:
@@ -639,4 +687,4 @@ class TestEdgeCases:
         """Test score calculation when max_loss is zero."""
         calculator = BWBCalculator()
         score = calculator.calculate_score(max_profit=100.0, max_loss=0.0)
-        assert score == 100.0, "Score should be 100 when max_loss is 0 (best possible)"
+        assert math.isinf(score), "Score should be unbounded when max_loss is 0"

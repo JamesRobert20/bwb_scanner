@@ -131,8 +131,8 @@ class OptionsChainLoader:
         
         return df
     
+    @staticmethod
     def filter_by_ticker_and_expiry(
-        self, 
         df: pd.DataFrame, 
         ticker: str, 
         expiry: str
@@ -153,7 +153,8 @@ class OptionsChainLoader:
             (df["expiry"] == expiry)
         ].copy()
     
-    def filter_calls_only(self, df: pd.DataFrame) -> pd.DataFrame:
+    @staticmethod
+    def filter_calls_only(df: pd.DataFrame) -> pd.DataFrame:
         """
         Filter to include only call options.
         

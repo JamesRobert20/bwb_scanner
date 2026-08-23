@@ -2,7 +2,8 @@
 Main BWB scanner module that orchestrates the scanning process.
 """
 
-from typing import Optional
+from typing import Optional, Union
+from pathlib import Path
 import pandas as pd
 from .data_loader import OptionsChainLoader
 from .strategy import BWBConstructor, BWBValidator
@@ -16,23 +17,62 @@ class BWBScanner:
     
     def __init__(
         self,
-        csv_path: str,
-        validator: Optional[BWBValidator] = None
+        csv_path: Optional[Union[str, Path]] = None,
+        validator: Optional[BWBValidator] = None,
+        chain_data: Optional[pd.DataFrame] = None
     ):
         """
-        Initialize scanner with data source and validator.
+        Initialize scanner with a CSV path and/or in-memory chain data.
         
         Args:
             csv_path: Path to options chain CSV file
             validator: Optional BWBValidator instance
+            chain_data: Optional pre-loaded options chain DataFrame
         """
-        self.loader = OptionsChainLoader(csv_path)
+        if csv_path is None and chain_data is None:
+            raise ValueError("Provide csv_path or chain_data")
+        
+        self.loader = OptionsChainLoader(csv_path) if csv_path is not None else None
         self.constructor = BWBConstructor(validator)
-        self.chain_data: Optional[pd.DataFrame] = None
+        self.chain_data: Optional[pd.DataFrame] = (
+            chain_data.copy() if chain_data is not None else None
+        )
+    
+    @classmethod
+    def from_dataframe(
+        cls,
+        chain_data: pd.DataFrame,
+        validator: Optional[BWBValidator] = None
+    ) -> "BWBScanner":
+        """Create a scanner from an in-memory options chain."""
+        return cls(validator=validator, chain_data=chain_data)
     
     def load_data(self) -> None:
-        """Load and validate options chain data."""
+        """Load and validate options chain data from CSV."""
+        if self.loader is None:
+            raise RuntimeError("No CSV path configured; chain_data was provided directly")
         self.chain_data = self.loader.load()
+    
+    def _ensure_data(self) -> pd.DataFrame:
+        if self.chain_data is None:
+            self.load_data()
+        assert self.chain_data is not None
+        return self.chain_data
+    
+    def _filter_ticker_expiry(
+        self,
+        df: pd.DataFrame,
+        ticker: str,
+        expiry: str
+    ) -> pd.DataFrame:
+        if self.loader is not None:
+            return self.loader.filter_by_ticker_and_expiry(df, ticker, expiry)
+        return OptionsChainLoader.filter_by_ticker_and_expiry(df, ticker, expiry)
+    
+    def _filter_calls(self, df: pd.DataFrame) -> pd.DataFrame:
+        if self.loader is not None:
+            return self.loader.filter_calls_only(df)
+        return OptionsChainLoader.filter_calls_only(df)
     
     def scan(
         self,
@@ -49,35 +89,24 @@ class BWBScanner:
         Returns:
             DataFrame with valid BWB positions sorted by score (best first)
         """
-        if self.chain_data is None:
-            self.load_data()
+        chain_data = self._ensure_data()
         
-        # Filter chain for ticker and expiry
-        filtered_chain = self.loader.filter_by_ticker_and_expiry(
-            self.chain_data,
-            ticker,
-            expiry
-        )
+        filtered_chain = self._filter_ticker_expiry(chain_data, ticker, expiry)
         
         if filtered_chain.empty:
             return self._create_empty_result()
         
-        # Filter for calls only
-        calls_chain = self.loader.filter_calls_only(filtered_chain)
+        calls_chain = self._filter_calls(filtered_chain)
         
         if calls_chain.empty:
             return self._create_empty_result()
         
-        # Find all valid BWB combinations
         positions = self.constructor.find_all_combinations(calls_chain)
         
         if not positions:
             return self._create_empty_result()
         
-        # Convert to DataFrame
         results_df = pd.DataFrame([pos.to_dict() for pos in positions])
-        
-        # Sort by score (best first)
         results_df = results_df.sort_values("score", ascending=False)
         results_df = results_df.reset_index(drop=True)
         
@@ -93,13 +122,9 @@ class BWBScanner:
         Returns:
             DataFrame with all valid BWB positions sorted by score
         """
-        if self.chain_data is None:
-            self.load_data()
+        chain_data = self._ensure_data()
         
-        # Get all expiries for this ticker
-        ticker_data = self.chain_data[
-            self.chain_data["symbol"] == ticker.upper()
-        ]
+        ticker_data = chain_data[chain_data["symbol"] == ticker.upper()]
         
         if ticker_data.empty:
             return self._create_empty_result()
@@ -115,7 +140,6 @@ class BWBScanner:
         if not all_results:
             return self._create_empty_result()
         
-        # Combine all results
         combined_df = pd.concat(all_results, ignore_index=True)
         combined_df = combined_df.sort_values("score", ascending=False)
         combined_df = combined_df.reset_index(drop=True)
@@ -149,12 +173,17 @@ class BWBScanner:
                 "avg_max_loss": 0.0
             }
         
+        finite_scores = results["score"].replace([float("inf"), float("-inf")], pd.NA).dropna()
+        avg_score = round(float(finite_scores.mean()), 4) if len(finite_scores) else float("inf")
+        best_score = results["score"].max()
+        worst_score = results["score"].min()
+        
         return {
             "total_positions": len(results),
-            "avg_score": round(results["score"].mean(), 4),
+            "avg_score": avg_score,
             "avg_credit": round(results["credit"].mean(), 2),
             "avg_max_profit": round(results["max_profit"].mean(), 2),
             "avg_max_loss": round(results["max_loss"].mean(), 2),
-            "best_score": round(results["score"].max(), 4),
-            "worst_score": round(results["score"].min(), 4)
+            "best_score": best_score if not pd.isna(best_score) else 0.0,
+            "worst_score": worst_score if not pd.isna(worst_score) else 0.0
         }
