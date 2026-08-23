@@ -83,9 +83,12 @@ SPY,2025-11-30,440,call"""
         assert pd.api.types.is_numeric_dtype(df["bid"])
         assert pd.api.types.is_numeric_dtype(df["delta"])
         
-        # Check string columns
-        assert df["symbol"].dtype == object
-        assert df["type"].dtype == object
+        # Check string columns (pandas may use object, StringDtype, or str)
+        def is_stringlike(dtype) -> bool:
+            return dtype == object or str(dtype) in {"string", "str"} or str(dtype).startswith("string")
+
+        assert is_stringlike(df["symbol"].dtype)
+        assert is_stringlike(df["type"].dtype)
     
     def test_option_type_validation(self):
         """Test that invalid option types are rejected."""
